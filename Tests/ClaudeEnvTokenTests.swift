@@ -355,6 +355,165 @@ final class ClaudeEnvTokenTests: XCTestCase {
         XCTAssertEqual(reading.windows[1].usedFraction ?? -1, 0.20, accuracy: 0.0001)
     }
 
+    func testKeychainUsageRateLimitFallsBackToHeaderProbe() async throws {
+        let recorder = ClaudeRequestRecorder()
+        ClaudeEnvURLProtocol.handler = { request in
+            let index = recorder.append(request)
+            if index == 0 {
+                return Self.response(
+                    for: request,
+                    status: 429,
+                    json: "{}",
+                    headers: ["Retry-After": "120"]
+                )
+            }
+            return Self.response(for: request, status: 200, json: "{}", headers: Self.bothRateLimitHeaders)
+        }
+        let provider = makeProvider(
+            loadEnvironment: { nil },
+            loadKeychain: { Self.credential("keychain-token") }
+        )
+
+        let reading = try await provider.fetch()
+
+        XCTAssertEqual(recorder.requests.count, 2)
+        let usageRequest = try request(recorder, at: 0)
+        let headerRequest = try request(recorder, at: 1)
+        XCTAssertEqual(usageRequest.httpMethod, "GET")
+        XCTAssertEqual(usageRequest.url, ClaudeOAuth.usageURL)
+        assertMessagesProbe(headerRequest, token: "keychain-token")
+        XCTAssertEqual(reading.windows.map(\.id), ["session", "weekly_all"])
+        let sessionWindow = try XCTUnwrap(reading.windows.first)
+        let weeklyWindow = try XCTUnwrap(reading.windows.dropFirst().first)
+        XCTAssertEqual(sessionWindow.usedFraction ?? -1, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(weeklyWindow.usedFraction ?? -1, 0.91, accuracy: 0.0001)
+    }
+
+    func testKeychainHeaderProbeFailurePreservesUsageRateLimit() async throws {
+        let recorder = ClaudeRequestRecorder()
+        ClaudeEnvURLProtocol.handler = { request in
+            let index = recorder.append(request)
+            if index == 0 {
+                return Self.response(
+                    for: request,
+                    status: 429,
+                    json: "{}",
+                    headers: ["Retry-After": "120"]
+                )
+            }
+            return Self.response(for: request, status: 200, json: "{}")
+        }
+        let provider = makeProvider(
+            loadEnvironment: { nil },
+            loadKeychain: { Self.credential("keychain-token") }
+        )
+
+        do {
+            _ = try await provider.fetch()
+            XCTFail("expected original rateLimited error")
+        } catch let error as UsageFetchError {
+            XCTAssertEqual(error, .rateLimited(retryAfter: 120))
+        }
+        XCTAssertEqual(recorder.requests.count, 2)
+        XCTAssertEqual(try request(recorder, at: 0).url, ClaudeOAuth.usageURL)
+        assertMessagesProbe(try request(recorder, at: 1), token: "keychain-token")
+    }
+
+    func testKeychainHeaderProbeAuthFailureThrowsNeedsAuth() async throws {
+        let recorder = ClaudeRequestRecorder()
+        ClaudeEnvURLProtocol.handler = { request in
+            let index = recorder.append(request)
+            if index == 0 {
+                return Self.response(
+                    for: request,
+                    status: 429,
+                    json: "{}",
+                    headers: ["Retry-After": "120"]
+                )
+            }
+            return Self.response(for: request, status: 401, json: "{}")
+        }
+        let provider = makeProvider(
+            loadEnvironment: { nil },
+            loadKeychain: { Self.credential("keychain-token") }
+        )
+
+        do {
+            _ = try await provider.fetch()
+            XCTFail("expected needsAuth")
+        } catch let error as UsageFetchError {
+            XCTAssertEqual(error, .needsAuth)
+        }
+        XCTAssertEqual(recorder.requests.count, 2)
+        XCTAssertEqual(try request(recorder, at: 0).url, ClaudeOAuth.usageURL)
+        assertMessagesProbe(try request(recorder, at: 1), token: "keychain-token")
+    }
+
+    func testKeychainHeaderResultIsReusedForTheCacheInterval() async throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let clock = ManualClock(start)
+        let recorder = ClaudeRequestRecorder()
+        ClaudeEnvURLProtocol.handler = { request in
+            recorder.append(request)
+            if request.url == ClaudeOAuth.usageURL {
+                return Self.response(
+                    for: request,
+                    status: 429,
+                    json: "{}",
+                    headers: ["Retry-After": "120"]
+                )
+            }
+            return Self.response(for: request, status: 200, json: "{}", headers: Self.bothRateLimitHeaders)
+        }
+        let provider = makeProvider(
+            loadEnvironment: { nil },
+            loadKeychain: { Self.credential("keychain-token") },
+            envHeaderCacheInterval: 300,
+            now: { clock.now() }
+        )
+
+        let first = try await provider.fetch()
+        clock.advance(by: 100)
+        let second = try await provider.fetch()
+        XCTAssertEqual(recorder.requests.count, 2)
+        XCTAssertEqual(second.fetchedAt, first.fetchedAt)
+        XCTAssertEqual(second.windows, first.windows)
+
+        clock.advance(by: 201)
+        let third = try await provider.fetch()
+        XCTAssertEqual(recorder.requests.count, 4)
+        XCTAssertEqual(third.fetchedAt, start.addingTimeInterval(301))
+        XCTAssertEqual(recorder.requests.map(\.url), [
+            ClaudeOAuth.usageURL,
+            ClaudeOAuth.messagesURL,
+            ClaudeOAuth.usageURL,
+            ClaudeOAuth.messagesURL
+        ])
+        assertMessagesProbe(try request(recorder, at: 1), token: "keychain-token")
+        assertMessagesProbe(try request(recorder, at: 3), token: "keychain-token")
+    }
+
+    func testKeychainUsageBadResponseDoesNotProbeHeaders() async throws {
+        let recorder = ClaudeRequestRecorder()
+        ClaudeEnvURLProtocol.handler = { request in
+            recorder.append(request)
+            return Self.response(for: request, status: 500, json: "{}")
+        }
+        let provider = makeProvider(
+            loadEnvironment: { nil },
+            loadKeychain: { Self.credential("keychain-token") }
+        )
+
+        do {
+            _ = try await provider.fetch()
+            XCTFail("expected badResponse")
+        } catch let error as UsageFetchError {
+            XCTAssertEqual(error, .badResponse(status: 500))
+        }
+        XCTAssertEqual(recorder.requests.count, 1)
+        XCTAssertEqual(try request(recorder, at: 0).url, ClaudeOAuth.usageURL)
+    }
+
     func testRateLimitedHonorsRetryAfterSeconds() async throws {
         let recorder = ClaudeRequestRecorder()
         try await assertUsageEndpointRateLimit(recorder: recorder, header: "3569", expected: 3569)
@@ -694,6 +853,17 @@ final class ClaudeEnvTokenTests: XCTestCase {
             file: file,
             line: line
         )
+    }
+
+    private func request(
+        _ recorder: ClaudeRequestRecorder,
+        at index: Int,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> URLRequest {
+        let requests = recorder.requests
+        XCTAssertGreaterThan(requests.count, index, file: file, line: line)
+        return try XCTUnwrap(requests.dropFirst(index).first, file: file, line: line)
     }
 
     private func makeProvider(

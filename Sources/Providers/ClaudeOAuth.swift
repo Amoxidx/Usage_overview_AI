@@ -9,8 +9,9 @@ import Foundation
 /// `anthropic-ratelimit-unified-5h-utilization` or
 /// `anthropic-ratelimit-unified-7d-utilization`. A 404, or a non-2xx response
 /// without either, is not a usable probe; the provider then lists
-/// `GET /v1/models`. The login-keychain access token still
-/// uses `GET /api/oauth/usage`. Used when `claude /usage` no longer prints
+/// `GET /v1/models`. The login-keychain access token first uses
+/// `GET /api/oauth/usage`, then falls back to the same header probe when the
+/// usage endpoint is rate-limited. Used when `claude /usage` no longer prints
 /// `Current session: N% used` (CLI 2.1.233+ dumps contribution stats instead).
 enum ClaudeOAuth {
     static let service = "Claude Code-credentials"
