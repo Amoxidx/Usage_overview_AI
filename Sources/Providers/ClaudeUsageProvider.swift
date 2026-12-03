@@ -9,10 +9,11 @@ import Foundation
 /// `GET /v1/models` and tries haiku ids first, then the rest, at most four
 /// extra probes. The first model that returns either utilization is remembered. A
 /// search that finds none waits an hour before listing models again. A
-/// successful env reading is reused for `envHeaderCacheInterval` (default
+/// successful header reading is reused for `envHeaderCacheInterval` (default
 /// 300s) without another request; the stored `fetchedAt` is kept. The keychain
-/// item `Claude Code-credentials` still uses the usage endpoint. A 401/403 on
-/// the env token or on `/v1/models` falls back to the keychain; any other
+/// item `Claude Code-credentials` first uses the usage endpoint and falls back
+/// to the same header probe when that endpoint is rate-limited. A 401/403 on
+/// the env token or on `/v1/models` falls back to the keychain; any other env
 /// failure is returned as-is.
 actor ClaudeUsageProvider: UsageProvider {
     nonisolated let id: ProviderID = .claude
@@ -33,8 +34,8 @@ actor ClaudeUsageProvider: UsageProvider {
     private var preferredProbeModel: String?
     /// Start of the hour in which a completed search found no usable model.
     private var modelSearchFailedAt: Date?
-    /// Last successful env-header reading, including its original `fetchedAt`.
-    private var envHeaderCache: UsageReading?
+    /// Last successful header reading, including its original `fetchedAt`.
+    private var headerCache: UsageReading?
 
     init(session: URLSession = .shared,
          runCLI: (@Sendable () throws -> String)? = nil,
@@ -58,29 +59,42 @@ actor ClaudeUsageProvider: UsageProvider {
         if let windows = await cliWindows() {
             return reading(windows)
         }
-        if let cached = freshEnvCache() {
+        if let cached = freshHeaderCache() {
             return cached
         }
         if let credential = loadEnvironment() {
             do {
-                let windows = try await fetchEnvHeaderWindows(credential)
+                let windows = try await fetchHeaderWindows(credential)
                 let result = reading(windows)
-                envHeaderCache = result
+                headerCache = result
                 return result
             } catch UsageFetchError.needsAuth {
                 // 401/403: the env token was rejected. The keychain may still be valid.
             }
         }
         let credential = try loadKeychain()
-        let windows = try await ClaudeOAuth.fetchWindows(session: session, credential: credential)
-        return reading(windows)
+        do {
+            let windows = try await ClaudeOAuth.fetchWindows(session: session, credential: credential)
+            return reading(windows)
+        } catch UsageFetchError.rateLimited(let retryAfter) {
+            do {
+                let windows = try await fetchHeaderWindows(credential)
+                let result = reading(windows)
+                headerCache = result
+                return result
+            } catch UsageFetchError.needsAuth {
+                throw UsageFetchError.needsAuth
+            } catch {
+                throw UsageFetchError.rateLimited(retryAfter: retryAfter)
+            }
+        }
     }
 
     /// Zero and negative intervals never hit: tests pass 0 to force a request.
     /// A negative age (clock moved backwards) is not treated as fresh.
-    private func freshEnvCache() -> UsageReading? {
+    private func freshHeaderCache() -> UsageReading? {
         guard envHeaderCacheInterval > 0,
-              let cached = envHeaderCache,
+              let cached = headerCache,
               let fetchedAt = cached.fetchedAt
         else { return nil }
         let age = now().timeIntervalSince(fetchedAt)
@@ -88,7 +102,7 @@ actor ClaudeUsageProvider: UsageProvider {
         return cached
     }
 
-    private func fetchEnvHeaderWindows(
+    private func fetchHeaderWindows(
         _ credential: ClaudeOAuth.Credential
     ) async throws -> [UsageWindow] {
         let model = preferredProbeModel ?? ClaudeOAuth.defaultProbeModel
